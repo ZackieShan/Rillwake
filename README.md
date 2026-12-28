@@ -4,15 +4,18 @@
 
 Give a stream an uneven bed, send a gust across a pond, or let a boat push water aside. Rillwake simulates depth and horizontal momentum on a grid. The surface shader and your gameplay code read the same water state.
 
-![Waves travelling through Rillwake’s interactive tiled basin](docs/basin.webp)
+[![A crest of fine white foam spreads across the tile grid in the Rillwake demo](docs/impact.jpg)](docs/impact.gif)
+
+[Watch the impact](docs/impact.gif) · [See the whole basin in motion](docs/basin.webp) · [Browse 4K screenshots](#basin-screenshots)
 
 ## Living Water
 
-Moving hulls shift water toward the bow. Foam lingers in eddies, and
-fine flecks drift across ragged streaks. Rain ripples travel with the current. The surface bends reflections at the waterline
-and focuses sunlight on shallow beds. Use the sediment control for shallow, silty streams. Both packages include a two-depth dam release test.
-The [integration guide](addons/regatta_water/README.md#drawing-and-limits)
-covers lighting controls and simulation limits.
+| Two waves meeting | Rain in reflected light |
+| --- | --- |
+| ![Two bursts of clicks send wave fronts through each other above the tiled floor](docs/crossing.gif) | ![Rain rings drift through the bright reflection as a wave crosses the basin](docs/rain.gif) |
+| Follow the grout lines as the crests pass. Refraction makes the straight lines appear to bend. | Watch the small rings travel with the current and break up the reflection. |
+
+Moving hulls shift water toward the bow. Foam lingers in eddies, and fine flecks drift across ragged streaks. Sunlight focuses on shallow beds. The [integration guide](addons/regatta_water/README.md#drawing-and-limits) covers lighting, sediment and simulation limits.
 
 ## Try it in Godot
 
@@ -21,6 +24,12 @@ covers lighting controls and simulation limits.
 3. Click the water. Watch a wave spread out, reflect from the walls and bend the grid lines underneath it.
 
 The demo creates its own geometry, lights and materials. You need a graphics device with compute shaders and RGBA32F storage and filtering. The Compatibility renderer cannot run the solver.
+
+### Basin screenshots
+
+[Full basin](docs/basin.jpg) · [Foam at the crest](docs/impact.jpg) · [Crossing waves](docs/crossing.jpg) · [Rain ripples](docs/rain.jpg)
+
+Captured in Godot 4.8 at 3840 × 2160 with the [demo scene](addons/regatta_water/demo.tscn) on the main branch. The full view uses the starting camera. The close-ups move the camera and use the same impulses as clicking the water. To reproduce the foamy crest, click several times in quick succession along a short line.
 
 ## Add it to a game
 
