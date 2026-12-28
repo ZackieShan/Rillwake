@@ -45,6 +45,8 @@ uniform vec3 foam_color : source_color = vec3(0.94, 0.98, 0.96);
 uniform float roughness = 0.06;
 // How lively the small ripples that catch the light are.
 uniform float ripple_detail = 0.6;
+// Normalised direct sun available for focusing onto the bed.
+uniform float direct_sun : hint_range(0.0, 1.0) = 0.65;
 uniform float foam_amount = 1.0;
 uniform float rain_speckle = 0.0;
 
@@ -242,6 +244,8 @@ void fragment() {
 	float spin = clamp(curl, -9.0, 9.0);
 	vec2 wiggle = vec2(0.0);
 	float broken = 0.0;
+	float beads = 0.0;
+	float resolved = 1.0 - smoothstep(0.00055, 0.0022, footprint);
 	const float CYCLE = 0.63;
 	for (int layer = 0; layer < 2; layer++) {
 		float beat = flow_time / CYCLE + float(layer) * 0.5;
@@ -257,6 +261,14 @@ void fragment() {
 		vec2 packet = broad + transpose(ROT) * small * (0.43 + 0.4 * boiling);
 		wiggle += weight * (packet + vec2(-packet.y, packet.x) * (age * spin * 0.5));
 		if (foam_here > 0.1) {
+			// Tiny bubble rims drift with the same packets as the foam.
+			if (resolved > 0.0) {
+				vec2 grid = at * 240.0 + broad * 0.39 + shift;
+				float seed = hash(floor(grid));
+				float radius = length(fract(grid) - 0.5);
+				float rim = abs(radius - 0.15 - 0.19 * seed);
+				beads += weight * smoothstep(0.35, 0.9, seed) * (1.0 - smoothstep(0.035, 0.16, rim));
+			}
 			broken += weight * (0.62 * blotch(at * vec2(42.0, 56.0))
 					+ 0.38 * blotch(at * vec2(170.0, 195.0)));
 		}
@@ -284,13 +296,19 @@ void fragment() {
 	slopes *= thick * ripple_detail * (1.0 + 0.4 * boiling * smoothstep(0.7, 1.5, shooting));
 	surface_normal = normalize(surface_normal + TANGENT * slopes.x + BINORMAL * slopes.y);
 
-	float foam = 0.94 * smoothstep(0.23, 0.83, foam_here * foam_amount * (0.15 + 1.1 * broken)) * thick;
+	float air = foam_here * foam_amount;
+	float blanket = smoothstep(0.25, 0.86, air * (0.15 + 1.1 * broken));
+	float lace = smoothstep(0.1, 0.55, air) * beads * resolved;
+	float foam = (0.9 * blanket + (1.0 - blanket) * lace) * thick;
 	float wet = smoothstep(-0.0005, 0.0025, depth);
 	// Thin meniscus against the hull and the curb. Depth is in metres,
 	// so the contact band shrinks naturally into the distance.
 	float gap = eye_depth(SCREEN_UV, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z;
 	float contact = (1.0 - smoothstep(0.0, 0.009, gap)) * thick;
-	surface_normal = normalize(mix(surface_normal, normalize(surface_normal + VIEW * 0.18), contact));
+	// Bend the reflection across the actual contact edge in view space.
+	vec2 edge_slope = vec2(dFdx(gap), -dFdy(gap));
+	vec2 rim = edge_slope * inversesqrt(dot(edge_slope, edge_slope) + 0.000001);
+	surface_normal = normalize(surface_normal + contact * (VIEW * 0.1 + vec3(rim * 0.29, 0.0)));
 	NORMAL = surface_normal;
 	float cosine = clamp(dot(surface_normal, VIEW), 0.0, 1.0);
 	float fresnel = 0.0204 + 0.9796 * pow(1.0 - cosine, 5.0);
@@ -310,7 +328,16 @@ void fragment() {
 	float thickness = min(path, max(0.0, eye_depth(uv, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z) / max(-ray.z, 0.1));
 	vec3 transmission = exp(-thickness * murk * vec3(1.30, 0.94, 0.88));
 	vec3 seen = textureLod(screen_behind, uv, 0.0).rgb * mix(vec3(1.0), shallow_color, wet) * transmission;
-	seen *= 1.0 - 0.32 * contact;
+	// Approximate ray convergence from the divergence of the ripple
+	// slopes in metres. Reuse the filtered waves and fade at grazing angles.
+	vec2 sx = dFdx(slopes);
+	vec2 sy = dFdy(slopes);
+	float det = dx.x * dy.y - dx.y * dy.x;
+	float div = dot(sx, vec2(dy.y, -dy.x)) + dot(sy, vec2(-dx.y, dx.x));
+	float focus = -div * sign(det) * thickness / max(abs(det), 1e-9);
+	float sun = direct_sun * fine * thick * smoothstep(0.12, 0.6, cosine) * (1.0 - 0.7 * boiling);
+	seen *= 1.0 + sun * (0.46 * smoothstep(0.18, 1.3, focus) - 0.08);
+	seen *= 1.0 - 0.28 * contact;
 	ALBEDO = mix(deep_color * (1.0 - transmission), foam_color, foam);
 	EMISSION = seen * (1.0 - foam) * (1.0 - fresnel) + foam_color * foam * 0.1;
 	ALPHA = wet * outer;
@@ -318,8 +345,8 @@ void fragment() {
 	SPECULAR = 0.35;
 	METALLIC = 0.0;
 	RADIANCE = vec4(0.0);
-	if (local_reflections && fresnel > 0.021 && foam < 0.8 && cosine > 0.0) {
+	if (local_reflections && fresnel > 0.023 && foam < 0.8 && cosine > 0.0) {
 		vec4 hit = trace_local(VERTEX, reflect(-VIEW, surface_normal), PROJECTION_MATRIX, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR, ROUGHNESS);
-		RADIANCE = vec4(hit.rgb, hit.a * (1.0 - foam));
+		RADIANCE = vec4(hit.rgb, hit.a * (1.0 - foam) * smoothstep(0.023, 0.033, fresnel));
 	}
 }

@@ -146,10 +146,12 @@ vec3 trade(vec3 left, float bed_left, vec3 right, float bed_right, vec3 before, 
 // A hull imposes an external pressure p = rho*g*head. Including head
 // in hydrostatic reconstruction on BOTH sides of every face creates
 // displacement and waves without adding or removing any water.
-vec4 build_forcing(vec2 place, float elevation) {
+vec4 build_forcing(ivec2 at, vec2 place, float elevation) {
 	vec4 accum = vec4(elevation, 0.0, 0.0, 0.0);
 	if (place.x > p.paddle_box.x && place.x < p.paddle_box.z &&
 			place.y > p.paddle_box.y && place.y < p.paddle_box.w) {
+		vec3 local = imageLoad(state_in, at).xyz;
+		vec2 current = local.yz / max(local.x, p.dry);
 		for (int i = 0; i < PADDLES; i++) {
 			if (float(i) >= p.wind.z) {
 				break;
@@ -157,7 +159,12 @@ vec4 build_forcing(vec2 place, float elevation) {
 			vec2 delta = (place - p.paddle_place[i].xy) / p.paddle_place[i].zw;
 			float reach = max(1.0 - dot(delta, delta), 0.0);
 			float drag = p.paddle_push[i].z;
-			accum += vec4(p.paddle_push[i].w, drag * p.paddle_push[i].xy, drag) * (reach * reach);
+			// Bias the pressure footprint toward the bow in the water frame.
+			// The odd correction integrates to zero on a uniform current.
+			vec2 slip = p.paddle_push[i].xy - current;
+			float bow = dot(delta, slip) * inversesqrt(0.16 + dot(slip, slip));
+			float head = p.paddle_push[i].w * (1.0 + 0.62 * bow * smoothstep(p.dry, 0.006, local.x));
+			accum += vec4(head, drag * p.paddle_push[i].xy, drag) * (reach * reach);
 		}
 	}
 	if (accum.w > 0.0) {
@@ -175,7 +182,7 @@ void main() {
 	vec4 bed = imageLoad(bed_map, at);
 	vec2 place = (vec2(at) + 0.5) * vec2(p.dx, p.dy) + vec2(0.0, p.offset_min);
 	if (pass_id.prepare != 0) {
-		imageStore(forcing, at, build_forcing(place, bed.x));
+		imageStore(forcing, at, build_forcing(at, place, bed.x));
 		return;
 	}
 	vec4 aux = imageLoad(aux_map, at);
@@ -360,7 +367,12 @@ void main() {
 		float upstream_along = speed.x >= 0.0 ? west.w : east.w;
 		float upstream_across = speed.y >= 0.0 ? south.w : north.w;
 		float drifting = here.w + carried.x * (upstream_along - here.w) + carried.y * (upstream_across - here.w);
-		foam = max(drifting * exp(-p.dt * 2.2), made);
+		// Shear winds existing bubbles into longer streamers. It cannot
+		// generate whitewater by itself in a smooth laminar channel.
+		float shear = abs((east.z / max(east.x, p.dry) - west.z / max(west.x, p.dry)) / (2.0 * p.dx)
+				- (north.y / max(north.x, p.dry) - south.y / max(south.x, p.dry)) / (2.0 * p.dy));
+		float retention = smoothstep(2.0, 12.0, shear) * smoothstep(0.003, 0.018, depth);
+		foam = max(drifting * exp(-p.dt * (2.2 - 1.25 * retention)), made);
 	} else {
 		moving = vec2(0.0);
 	}

@@ -191,6 +191,16 @@ func _water() -> void:
 	state = _grid(0.04)
 	var hull := _run(state, params, 150)
 	_expect(hull[CENTRE] < 0.038 and absf(_sum(hull) / _sum(state) - 1.0) < 1e-5, "hull pressure displaces water and conserves mass")
+	params[ShallowWater.PADDLE_PUSH] = 1.2
+	var forward := _run(state, params, 12)
+	params[ShallowWater.PADDLE_PUSH] = -1.2
+	var reverse := _run(state, params, 12)
+	_expect(forward[CENTRE + 4] < forward[CENTRE - 4] and
+			is_equal_approx(forward[CENTRE + 4], reverse[CENTRE - 4]) and
+			absf(_sum(forward) / _sum(state) - 1.0) < 1e-5, "bow pressure follows slip and preserves volume")
+	params[ShallowWater.PADDLE_PUSH + 2] = 0.05
+	var wake := _run(state, params, 12)
+	_expect(wake[CENTRE + 3] > 0.5 and wake[CENTRE + 3] <= 1.0, "moving hull entrains bounded foam")
 	var aux := _grid()
 	for i: int in range(2, aux.size(), 4):
 		aux[i] = 1.5
@@ -248,6 +258,12 @@ func _shear_layer() -> void:
 	var south := mixed[CENTRE - SIZE.x * 4 + 1]
 	_expect(north > -0.02 and north < 0.0 and absf(north + south) < 1e-6,
 			"shear layer exchanges equal and opposite momentum")
+	_expect(mixed[CENTRE + 3] < 0.001, "shear alone does not create whitewater")
+	for i: int in range(3, state.size(), 4):
+		state[i] = 0.7
+	var trail := _run(state, params, 40)
+	var quiet := trail[CENTRE - 5 * SIZE.x * 4 + 3]
+	_expect(quiet < trail[CENTRE + 3] and trail[CENTRE + 3] < 0.7, "foam decays more slowly in the shear layer")
 
 
 func _wash() -> void:

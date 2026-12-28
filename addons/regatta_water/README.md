@@ -122,6 +122,17 @@ Set `air_map` and `has_air` for a spatial field or use `uniform_air`.
 Update `water_map` and `flow_time` as the simulation advances. Turn off
 `local_reflections` to reduce GPU cost.
 
+Set the surface shader’s `direct_sun` from 0 (overcast or indoors) to 1
+(open sunlight). The default is 0.65. The shader estimates caustic light
+from local ripple convergence and the refracted path to the bed. Contact
+normals bend at submerged edges. Close-up bubble rims drift with the
+foam and fade below pixel scale. These effects reuse the existing textures.
+
+Hull pressure shifts forward according to the velocity of the body relative
+to the local current at the start of each batch. Set both velocity components
+even for pressure-only paddles. The peak head parameter now sets the centre
+head. Vorticity slows foam decay without generating foam on its own.
+
 The solver is depth averaged and explicitly stepped. It does
 not resolve overturning, vertical circulation or individual droplets.
 The renderer adds optical wave detail. Screen-space reflections only see

@@ -6,6 +6,14 @@ Give a stream an uneven bed, send a gust across a pond, or let a boat push water
 
 ![Waves travelling through Rillwake’s interactive tiled basin](docs/basin.webp)
 
+## Living Water
+
+Moving hulls shift water toward the bow. Foam lingers in eddies, and
+bubbles follow the flow. The surface bends reflections at the waterline
+and focuses sunlight on shallow beds. Clone main for these changes.
+The [integration guide](addons/regatta_water/README.md#drawing-and-limits)
+covers lighting controls and simulation limits.
+
 ## Try it in Godot
 
 1. Download the **demo** from [Releases](https://github.com/ZackieShan/Rillwake/releases/latest) or clone this repository.
