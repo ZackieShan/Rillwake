@@ -39,6 +39,9 @@ uniform vec3 deep_color : source_color = vec3(0.2, 0.21, 0.17);
 uniform vec3 shallow_color : source_color = vec3(0.86, 0.9, 0.88);
 // How fast the water hides its bed, for each metre of depth.
 uniform float murk = 16.0;
+// Optical suspension in shallow, fast water. Set to zero for a clean tank.
+uniform float sediment : hint_range(0.0, 1.0) = 0.0;
+uniform vec3 silt_color : source_color = vec3(0.46, 0.36, 0.22);
 // How far the ripples bend what is seen through them.
 uniform float bending = 0.05;
 uniform vec3 foam_color : source_color = vec3(0.94, 0.98, 0.96);
@@ -326,7 +329,12 @@ void fragment() {
 	float behind = eye_depth(uv, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z;
 	uv = mix(SCREEN_UV, uv, smoothstep(0.0, 0.004, behind));
 	float thickness = min(path, max(0.0, eye_depth(uv, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z) / max(-ray.z, 0.1));
-	vec3 transmission = exp(-thickness * murk * vec3(1.30, 0.94, 0.88));
+	// Use the local speed, depth and velocity gradients as a proxy for
+	// bed disturbance. Retain the same advected patterns as the surface.
+	float scour = smoothstep(0.27, 1.2, speed) * (1.0 - smoothstep(0.025, 0.115, deep));
+	float suspended = sediment * scour * (0.28 + 0.72 * boiling) * thick
+			* clamp(0.86 + wiggle.x * 0.45, 0.4, 1.0);
+	vec3 transmission = exp(-thickness * (murk + 32.0 * suspended) * vec3(1.30, 0.94, 0.88));
 	vec3 seen = textureLod(screen_behind, uv, 0.0).rgb * mix(vec3(1.0), shallow_color, wet) * transmission;
 	// Approximate ray convergence from the divergence of the ripple
 	// slopes in metres. Reuse the filtered waves and fade at grazing angles.
@@ -338,10 +346,13 @@ void fragment() {
 	float sun = direct_sun * fine * thick * smoothstep(0.12, 0.6, cosine) * (1.0 - 0.7 * boiling);
 	seen *= 1.0 + sun * (0.46 * smoothstep(0.18, 1.3, focus) - 0.08);
 	seen *= 1.0 - 0.28 * contact;
-	ALBEDO = mix(deep_color * (1.0 - transmission), foam_color, foam);
+	// Turbulent spill crests stretch the highlights across the lip.
+	float sheet = smoothstep(1.0, 1.9, shooting) * smoothstep(0.001, 0.005, deep)
+			* (1.0 - smoothstep(0.009, 0.025, deep)) * fine;
+	ALBEDO = mix(mix(deep_color, silt_color, suspended) * (1.0 - transmission), foam_color, foam);
 	EMISSION = seen * (1.0 - foam) * (1.0 - fresnel) + foam_color * foam * 0.1;
 	ALPHA = wet * outer;
-	ROUGHNESS = mix(clamp(roughness + 0.025 * rain + 0.008 * min(8.0, length(wind)) + boiling * 0.06, 0.02, 1.0), 0.85, foam);
+	ROUGHNESS = mix(clamp(roughness - sheet * 0.04 + 0.025 * rain + 0.008 * min(8.0, length(wind)) + boiling * 0.06, 0.02, 1.0), 0.85, foam);
 	SPECULAR = 0.35;
 	METALLIC = 0.0;
 	RADIANCE = vec4(0.0);

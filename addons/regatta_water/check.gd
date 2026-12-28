@@ -24,6 +24,7 @@ func _initialize() -> void:
 		_wave()
 		_shear_layer()
 		_wash()
+		_release()
 		_solver.stop()
 		_expect(_solver.start(SIZE.x, SIZE.y, shader), "restart after release")
 		_solver.stop()
@@ -280,3 +281,30 @@ func _wash() -> void:
 	_expect(wash[CENTRE + 2] < -0.01 and absf(_sum(wash) / _sum(state) - 1.0) < 1e-5,
 			"momentum brush drives a surge without adding water")
 	_expect(_sum(_run(_grid(), params, 20)) == 0.0, "dry brush leaves the bed dry")
+
+
+## Start with the same uneven depth in two closed channels. A dry ridge
+## holds one back for half a second, then comes out without adding water.
+func _release() -> void:
+	for upstream: float in [0.035, 0.075]:
+		var params := ShallowWater.parameters(CELL, DT)
+		var ridge := _grid()
+		var state := _grid(0.012)
+		for y in SIZE.y:
+			for x in 33:
+				var i := (y * SIZE.x + x) * 4
+				state[i] = upstream if x < 32 else 0.0
+				if x == 32:
+					ridge[i] = 0.11
+		_solver.set_maps(_grid(), _grid())
+		var open := _run(state, params, 500)
+		_solver.set_maps(ridge, _grid())
+		var held := _run(state, params, 500)
+		_solver.set_maps(_grid(), _grid())
+		var surge := _run(held, params, 200)
+		var rise := held[CENTRE - 4] - open[CENTRE - 4]
+		var gauge := CENTRE + 8
+		var speed := surge[gauge + 1] / maxf(surge[gauge], 0.00001)
+		print("Reservoir %.0f mm, retained %.2f mm, downstream %.3f m/s" % [upstream * 1000, rise * 1000, speed])
+		_expect(rise > 0.004 and speed > 0.1 and surge[gauge] > held[gauge], "removing the ridge sends a surge downstream")
+		_expect(absf(_sum(surge) / _sum(state) - 1.0) < 1e-5, "ridge removal preserves volume")

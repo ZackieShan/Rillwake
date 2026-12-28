@@ -141,3 +141,16 @@ and rotate vectors without solving curved-coordinate fluxes. The solver queues t
 readback with the compute work, then synchronises each batch to deliver the
 full current state to gameplay. Profile that cost
 on target hardware before increasing grid size.
+
+### Shallow spills and suspended sediment
+
+Set the surface material’s `sediment` between 0 (default, clean bed)
+and 1, and choose a `silt_color`. Fast shallow currents with strong local
+velocity gradients obscure the bed. The optical estimate reuses the
+advected slopes and fades in deep or still water. It does not transport
+sediment mass or alter the bed. Thin supercritical flows also have a
+smoother specular highlight. Neither effect adds a simulation pass.
+
+The GPU checks compare a clear channel and a removable ridge at two
+initial depths. They measure the retained water level and downstream
+velocity after release and check volume conservation in both cases.
