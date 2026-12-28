@@ -9,7 +9,7 @@ Give a stream an uneven bed, send a gust across a pond, or let a boat push water
 ## Living Water
 
 Moving hulls shift water toward the bow. Foam lingers in eddies, and
-bubbles follow the flow. The surface bends reflections at the waterline
+fine flecks drift across ragged streaks. Rain ripples travel with the current. The surface bends reflections at the waterline
 and focuses sunlight on shallow beds. Use the sediment control for shallow, silty streams. Both packages include a two-depth dam release test.
 The [integration guide](addons/regatta_water/README.md#drawing-and-limits)
 covers lighting controls and simulation limits.

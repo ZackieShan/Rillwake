@@ -26,6 +26,7 @@ uniform float offset_min = -0.25;
 uniform float bank_fade_rows = 0.0;
 uniform float flow_time = 0.0;
 
+uniform sampler2D foam_map : repeat_enable, filter_linear_mipmap;
 uniform sampler2D ripple_map : repeat_enable, filter_linear_mipmap;
 uniform sampler2D air_map : filter_linear, repeat_disable;
 uniform bool has_air = false;
@@ -66,15 +67,6 @@ varying float curl;
 
 float hash(vec2 cell) {
 	return fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-// Soft blotchy noise from 0 to 1.
-float blotch(vec2 at) {
-	vec2 cell = floor(at);
-	vec2 inside = fract(at);
-	inside = inside * inside * (3.0 - 2.0 * inside);
-	return mix(mix(hash(cell), hash(cell + vec2(1.0, 0.0)), inside.x),
-			mix(hash(cell + vec2(0.0, 1.0)), hash(cell + vec2(1.0, 1.0)), inside.x), inside.y);
 }
 
 varying float outer;
@@ -213,18 +205,24 @@ vec2 wave(vec2 pos, vec2 k, float omega, vec2 wind, float footprint) {
 
 // Two offset populations of impacts. Their radii stay within their cells.
 // Each generates a fading train of rings instead of a single bright pixel.
-vec2 impacts(vec2 grid, float time, float rain) {
+vec2 impacts(vec2 grid, float time, float rain, vec2 drift) {
 	vec2 cell = floor(grid);
 	float clock = time + hash(cell) * 9.0;
 	float age = fract(clock);
 	vec2 key = cell + floor(clock) * vec2(0.73, 1.13);
 	float falls = step(1.0 - rain, hash(key + 2.1));
 	vec2 delta = fract(grid) - 0.5 - (vec2(hash(key), hash(key + 13.7)) - 0.5) * 0.2;
+	// Let the current carry the impact centre without crossing the cell.
+	float size = hash(key + 4.3);
+	delta -= drift * age * 0.10;
 	float r = length(delta);
-	float front = r - 0.4 * age;
-	float envelope = exp(-front * front * 115.0) * (1.0 - smoothstep(0.33, 0.4, r));
-	return delta / max(r, 0.01) * sin(front * 80.0) * envelope * falls
-			* smoothstep(0.0, 0.06, age) * (1.0 - age);
+	float front = r - mix(0.31, 0.41, size) * age;
+	float envelope = exp(-front * front * 108.0) * (1.0 - smoothstep(0.28, 0.38, r));
+	// Shorter capillary waves lead the broad trough. Decay the tail
+	// to zero at the end of each drop's lifetime.
+	float phase = front * (58.0 + size * 15.0 + front * 48.0);
+	return delta / max(r, 0.01) * sin(phase) * envelope * falls
+			* smoothstep(0.0, 0.07, age) * (1.0 - smoothstep(0.12, 1.0, age));
 }
 
 void fragment() {
@@ -247,7 +245,10 @@ void fragment() {
 	float spin = clamp(curl, -9.0, 9.0);
 	vec2 wiggle = vec2(0.0);
 	float broken = 0.0;
-	float beads = 0.0;
+	float flecks = 0.0;
+	// Stretch down the channel and shear locally with crossflow.
+	vec2 drift = current / (0.50 + speed);
+	const vec2 stretch = vec2(0.62, 1.0);
 	float resolved = 1.0 - smoothstep(0.00055, 0.0022, footprint);
 	const float CYCLE = 0.63;
 	for (int layer = 0; layer < 2; layer++) {
@@ -263,17 +264,18 @@ void fragment() {
 				ROT * (dx * 2.6), ROT * (dy * 2.6)).rg * 2.0 - 1.0;
 		vec2 packet = broad + transpose(ROT) * small * (0.43 + 0.4 * boiling);
 		wiggle += weight * (packet + vec2(-packet.y, packet.x) * (age * spin * 0.5));
-		if (foam_here > 0.1) {
-			// Tiny bubble rims drift with the same packets as the foam.
-			if (resolved > 0.0) {
-				vec2 grid = at * 240.0 + broad * 0.39 + shift;
-				float seed = hash(floor(grid));
-				float radius = length(fract(grid) - 0.5);
-				float rim = abs(radius - 0.15 - 0.19 * seed);
-				beads += weight * smoothstep(0.35, 0.9, seed) * (1.0 - smoothstep(0.035, 0.16, rim));
-			}
-			broken += weight * (0.62 * blotch(at * vec2(42.0, 56.0))
-					+ 0.38 * blotch(at * vec2(170.0, 195.0)));
+		if (foam_here > 0.025) {
+			// Fold ragged streaks around the same eddies as the normals.
+			vec2 uv = stretch * at * 2.45 + shift + broad * 0.075 + small * 0.024 + drift * small.x * 0.062;
+			vec2 gx = stretch * dx * 2.45;
+			vec2 gy = stretch * dy * 2.45;
+			float tuft = textureGrad(foam_map, uv, gx, gy).r;
+			// Fine froth drifts on top of the streaks. Limit the drift
+			// gradient so the smallest flecks keep their texture in rapids.
+			vec2 speck = (course - drift * age * 0.46) * 24.0 + small * 0.13 + shift;
+			float grain = textureGrad(foam_map, speck, dx * 24.0, dy * 24.0).r;
+			broken += weight * (tuft * 0.64 + grain * 0.36);
+			flecks += weight * smoothstep(0.53, 0.73, grain + 0.26 * (tuft - 0.5));
 		}
 	}
 	float thick = smoothstep(0.001, 0.008, deep);
@@ -287,22 +289,24 @@ void fragment() {
 			+ wave(course, vec2(47.0, 266.0), 63.8, wind, footprint);
 	vec2 drops = vec2(0.0);
 	if (fine > 0.0 && rain > 0.0) {
-		drops = impacts(course * 9.0, flow_time * 3.45, rain)
-				+ impacts(mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * course * 15.0 + 0.47,
-						flow_time * 4.85, rain) * mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8));
+		const mat2 TURN = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8));
+		drops = impacts(course * 6.2, flow_time * 2.25, rain, drift)
+				+ 0.76 * transpose(TURN) * impacts(TURN * course * 12.7 + 0.47,
+						flow_time * 4.1, rain, TURN * drift);
 	}
 	float lively = 0.23 * rain + 0.25 * min(speed, 1.8) + 0.11 * foam_here + 0.12 * boiling;
 	vec2 slopes = wiggle * lively;
 	slopes += capillary * (0.022 / (1.0 + length(wind) * 0.17));
-	slopes += 0.31 * fine * drops;
+	slopes += 0.36 * fine * drops * (1.0 - 0.55 * boiling);
 	// Locally steepen the surface at fast transitions, not across an entire channel.
 	slopes *= thick * ripple_detail * (1.0 + 0.4 * boiling * smoothstep(0.7, 1.5, shooting));
 	surface_normal = normalize(surface_normal + TANGENT * slopes.x + BINORMAL * slopes.y);
 
 	float air = foam_here * foam_amount;
-	float blanket = smoothstep(0.25, 0.86, air * (0.15 + 1.1 * broken));
-	float lace = smoothstep(0.1, 0.55, air) * beads * resolved;
-	float foam = (0.9 * blanket + (1.0 - blanket) * lace) * thick;
+	float coverage = smoothstep(0.045, 0.78, air);
+	float strands = smoothstep(0.53, 0.80, broken + 0.19 * coverage);
+	float froth = mix(0.035, 0.91, strands) * coverage;
+	float foam = thick * (froth + (1.0 - froth) * flecks * resolved * smoothstep(0.03, 0.36, air));
 	float wet = smoothstep(-0.0005, 0.0025, depth);
 	// Thin meniscus against the hull and the curb. Depth is in metres,
 	// so the contact band shrinks naturally into the distance.

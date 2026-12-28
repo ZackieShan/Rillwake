@@ -10,6 +10,23 @@ const PIECE_COLUMNS := 64
 ## One small periodic slope texture serves every material. Mips remove
 ## fine crests that would be narrower than a pixel at grazing angles.
 static var _ripples: ImageTexture
+static var _froth: ImageTexture
+
+
+## A single tile shared by all reaches. Mip filtering keeps distant foam
+## from glittering as it passes through the camera's grazing angle.
+static func _foam_map() -> ImageTexture:
+	if _froth == null:
+		var noise := FastNoiseLite.new()
+		noise.seed = 193
+		noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+		noise.frequency = 0.048
+		noise.fractal_octaves = 5
+		noise.fractal_gain = 0.61
+		var tile := noise.get_seamless_image(256, 256, false, false, 0.25)
+		tile.generate_mipmaps()
+		_froth = ImageTexture.create_from_image(tile)
+	return _froth
 
 
 static func _ripple_map() -> ImageTexture:
@@ -33,6 +50,7 @@ static func build(parent: Node3D, material: ShaderMaterial, size: Vector2i, cell
 		push_error("Invalid surface dimensions or column frames")
 		return
 	material.set_shader_parameter(&"ripple_map", _ripple_map())
+	material.set_shader_parameter(&"foam_map", _foam_map())
 	material.set_shader_parameter(&"cell_size", cell)
 	material.set_shader_parameter(&"offset_min", offset_min)
 	var first: int = 0
