@@ -12,10 +12,15 @@
 // thin fast sheet over a drop, the standing wave below it, the surge when a
 // dam goes and the wash from a car all come out of these few lines.
 //
-// The scheme is a finite volume method with hydrostatic
-// reconstruction (Audusse et al. 2004) and a limited HLL flux. It keeps still water
-// still over any bed, never makes depth negative, and copes with dry ground,
-// steps and walls.
+// The scheme is a second order finite volume method: a limited linear
+// reconstruction in each cell, hydrostatic reconstruction at each face
+// (Audusse et al. 2004), an HLL flux and Heun's method in time. It keeps still
+// water still over any bed, never makes depth negative, and copes with dry
+// ground, steps and walls. Next to dry ground it drops to first order.
+//
+// Each step is two passes. The predictor applies fluxes only. The corrector
+// averages the two and then applies feeds, drains, brushes, wind and friction
+// once, so their exact integrals still hold.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -24,7 +29,7 @@ layout(rgba32f, set = 0, binding = 0) uniform restrict readonly image2D state_in
 layout(rgba32f, set = 0, binding = 1) uniform restrict writeonly image2D state_out;
 // bed height, Manning roughness, steady inflow (m/s), storm inflow (m/s at full storm)
 layout(rgba32f, set = 0, binding = 2) uniform restrict readonly image2D bed_map;
-// speed along and across of inflowing water, drain rate (1/s), unused
+// speed along and across of inflowing water, drain rate (1/s), its temperature (C)
 layout(rgba32f, set = 0, binding = 3) uniform restrict readonly image2D aux_map;
 
 const int BRUSHES = 12;
@@ -55,92 +60,117 @@ layout(set = 0, binding = 4, std140) uniform Params {
 	vec4 paddle_place[PADDLES];
 	// its own speed along and across, hold on the water (m/s), pressure head (m)
 	vec4 paddle_push[PADDLES];
-	// outward and tangential speeds (m/s), unused, unused
+	// outward and tangential speeds (m/s), temperature of added water (C), unused
 	vec4 brush_more[BRUSHES];
-	// closed tank, spatial wind enabled, wave correction, shear mixing
+	// closed tank, spatial wind enabled, reconstruction (1 full, 0 first order), shear mixing
 	vec4 options;
+	// inlet temperature, air temperature, surface exchange (m/s), laminar film drag on
+	vec4 heat;
 } p;
 
 layout(set = 0, binding = 5) uniform sampler2D air_map;
 // Effective bed, drag-weighted hull velocity, drag rate.
 layout(rgba32f, set = 0, binding = 6) uniform restrict image2D forcing;
-layout(push_constant, std430) uniform Pass { int prepare; } pass_id;
+// Heun averaging: the state at the start of the step.
+layout(rgba32f, set = 0, binding = 7) uniform restrict readonly image2D state_base;
+// Carried scalars, stored as depth * value: temperature (C), dye, spare, spare.
+layout(rgba32f, set = 0, binding = 8) uniform restrict readonly image2D carry_in;
+layout(rgba32f, set = 0, binding = 9) uniform restrict writeonly image2D carry_out;
+layout(rgba32f, set = 0, binding = 10) uniform restrict readonly image2D carry_base;
+layout(push_constant, std430) uniform Pass { int prepare; float blend; } pass_id;
 
-// Monotone slope shared by both cells at a face. A turning point,
-// discontinuity next to a flat cell or a dry stencil keeps the HLL flux.
-vec2 limited(vec2 a, vec2 b, vec2 c) {
-	return max(min(a, min(b, c)), vec2(0.0)) + min(max(a, max(b, c)), vec2(0.0));
+struct Side { float h; float bed; vec2 u; vec2 c; };
+
+float limit1(float a, float b) {
+	// Monotonised central: sharper than minmod, still never overshoots.
+	return a * b <= 0.0 ? 0.0 : sign(a) * min(min(1.5 * abs(a), 1.5 * abs(b)), 0.5 * abs(a + b));
 }
+vec2 limit2(vec2 a, vec2 b) { return vec2(limit1(a.x, b.x), limit1(a.y, b.y)); }
 
-// Sample free surface and normal velocity one cell beyond each face pair.
-vec3 stencil(ivec2 at, bool across) {
-	vec3 state = imageLoad(state_in, at).xyz;
-	float u = across ? state.z : state.y;
-	return vec3(state.x + imageLoad(forcing, at).x, u / max(state.x, p.dry), state.x);
-}
-
-
-// Water traded across the edge between a cell on the left and one on the
-// right. Each is (depth, depth * speed across the edge, depth * speed along
-// it). Also gives the push of each cell's own depth against a step in the bed.
-vec3 trade(vec3 left, float bed_left, vec3 right, float bed_right, vec3 before, vec3 after, float dt_over_dx, out float push_left, out float push_right) {
-	float g = p.gravity;
-	float step_top = max(bed_left, bed_right);
-	float h_left = max(left.x + bed_left - step_top, 0.0);
-	float h_right = max(right.x + bed_right - step_top, 0.0);
-	push_left = 0.5 * g * (left.x * left.x - h_left * h_left);
-	push_right = 0.5 * g * (right.x * right.x - h_right * h_right);
-	bool dry_left = h_left <= p.dry;
-	bool dry_right = h_right <= p.dry;
-	if (dry_left && dry_right) {
-		return vec3(0.0);
-	}
-	vec2 speed_left = left.x > p.dry ? left.yz / left.x : vec2(0.0);
-	vec2 speed_right = right.x > p.dry ? right.yz / right.x : vec2(0.0);
-	float wave_left = sqrt(g * h_left);
-	float wave_right = sqrt(g * h_right);
-	float slowest = min(speed_left.x - wave_left, speed_right.x - wave_right);
-	float fastest = max(speed_left.x + wave_left, speed_right.x + wave_right);
-	if (dry_left) {
-		slowest = speed_right.x - 2.0 * wave_right;
-		fastest = speed_right.x + wave_right;
-	} else if (dry_right) {
-		slowest = speed_left.x - wave_left;
-		fastest = speed_left.x + 2.0 * wave_left;
-	}
-	vec2 flux_left = vec2(h_left * speed_left.x, h_left * speed_left.x * speed_left.x + 0.5 * g * h_left * h_left);
-	vec2 flux_right = vec2(h_right * speed_right.x, h_right * speed_right.x * speed_right.x + 0.5 * g * h_right * h_right);
-	vec2 flux;
-	if (slowest >= 0.0) {
-		flux = flux_left;
-	} else if (fastest <= 0.0) {
-		flux = flux_right;
+// A cell seen along one axis. u.x is the speed across the faces on that axis.
+Side cell(ivec2 at, ivec2 axis, int off, ivec2 last, bool closed) {
+	ivec2 q = at + axis * off;
+	float flip = 1.0;
+	bool along = axis.x == 1;
+	int beyond = 0;
+	if (along) {
+		if (q.x < 0) { if (closed) { q.x = -1 - q.x; flip = -1.0; } else { beyond = -q.x; q.x = 0; } }
+		if (q.x > last.x) { if (closed) { q.x = 2 * last.x + 1 - q.x; flip = -1.0; } else { beyond = q.x - last.x; q.x = last.x; } }
 	} else {
-		flux = (fastest * flux_left - slowest * flux_right
-				+ slowest * fastest * (vec2(h_right, h_right * speed_right.x) - vec2(h_left, h_left * speed_left.x)))
-				/ (fastest - slowest);
+		if (q.y < 0) { q.y = -1 - q.y; flip = -1.0; }
+		if (q.y > last.y) { q.y = 2 * last.y + 1 - q.y; flip = -1.0; }
 	}
-	// Return a bounded part of the HLL numerical diffusion in smooth
-	// water. Limit the *free surface*, not depth, to preserve a static lake.
-	float h = min(h_left, h_right);
-	if (min(h, min(before.z, after.z)) > max(4.0 * p.dry, 0.001)) {
-		vec2 l = vec2(left.x + bed_left, speed_left.x);
-		vec2 r = vec2(right.x + bed_right, speed_right.x);
-		vec2 slope = limited(l - before.xy, r - l, after.xy - r);
-		float c = min(wave_left, wave_right);
-		float u = (speed_left.x + speed_right.x) * 0.5;
-		float signal = abs(u) + c;
-		float courant = clamp(dt_over_dx * signal, 0.0, 1.0);
-		float correction = 0.5 * p.options.z * (1.0 - courant) * c;
-		// Fade at jumps, steep steps and rapid drawdown.
-		correction *= 1.0 - smoothstep(0.10, 0.35, abs(r.x - l.x) / h);
-		flux += correction * vec2(slope.x, h * slope.y + u * slope.x);
+	vec4 s = imageLoad(state_in, q);
+	vec2 u = s.x > p.dry ? s.yz / s.x : vec2(0.0);
+	if (!along) u = u.yx;
+	u.x *= flip;
+	float bed = imageLoad(forcing, q).x;
+	if (beyond > 0) {
+		// An open end carries on at the slope of the last two cells. Water
+		// may leave over the far one but never comes back.
+		if (q.x > 0) u.x = abs(u.x);
+		float inside = imageLoad(forcing, q.x > 0 ? q - axis : q + axis).x;
+		float rise = float(beyond) * (bed - inside);
+		bed += q.x > 0 ? min(rise, 0.0) : rise;
 	}
-	// Tangential momentum is upwinded. A mixing length proportional
-	// to cell width exchanges momentum where adjacent streams shear.
-	float shear = speed_right.y - speed_left.y;
-	float stress = p.options.w * h * abs(shear) * shear;
-	return vec3(flux, flux.x * (flux.x >= 0.0 ? speed_left.y : speed_right.y) - stress);
+	return Side(s.x, bed, u, s.x > p.dry ? imageLoad(carry_in, q).xy / s.x : vec2(0.0));
+}
+
+// Values of cell c at its lower and upper faces. Reconstructs the free
+// surface and the depth, and gets the bed from their difference, so a still
+// lake stays still and a smooth slope has no steps in it.
+void faces(Side l, Side c, Side r, out Side lo, out Side hi) {
+	lo = c; hi = c;
+	if (p.options.z <= 0.0 || min(l.h, min(c.h, r.h)) < 0.0002) return;
+	// Where the bed steps by more than the depth, only an even slope is
+	// trusted. Rubble finer than the grid falls back to first order.
+	float fall = c.bed - l.bed, next = r.bed - c.bed;
+	float most = max(abs(fall), abs(next));
+	float even = fall * next > 0.0 ? min(abs(fall), abs(next)) / most : 0.0;
+	float trust = 0.5 * p.options.z * mix(1.0, smoothstep(0.4, 0.8, even), smoothstep(0.5, 1.0, most / c.h));
+	float dh = trust * limit1(c.h - l.h, r.h - c.h);
+	float de = trust * limit1(c.h + c.bed - l.h - l.bed, r.h + r.bed - c.h - c.bed);
+	vec2 du = trust * limit2(c.u - l.u, r.u - c.u);
+	vec2 dc = trust * limit2(c.c - l.c, r.c - c.c);
+	lo.h = c.h - dh; hi.h = c.h + dh;
+	float eta = c.h + c.bed;
+	lo.bed = eta - de - lo.h; hi.bed = eta + de - hi.h;
+	// Weighted so the pair of faces carries exactly the cell's momentum.
+	lo.u = c.u - du * hi.h / c.h; hi.u = c.u + du * lo.h / c.h;
+	lo.c = c.c - dc * hi.h / c.h; hi.c = c.c + dc * lo.h / c.h;
+}
+
+// HLL flux of (depth, normal momentum, tangential momentum) and scalars.
+vec3 trade(Side L, Side R, out float push_left, out float push_right, out vec2 carried) {
+	float g = p.gravity;
+	float top = max(L.bed, R.bed);
+	float hl = max(L.h + L.bed - top, 0.0);
+	float hr = max(R.h + R.bed - top, 0.0);
+	push_left = 0.5 * g * (L.h * L.h - hl * hl);
+	push_right = 0.5 * g * (R.h * R.h - hr * hr);
+	carried = vec2(0.0);
+	bool dl = hl <= p.dry, dr = hr <= p.dry;
+	if (dl && dr) return vec3(0.0);
+	float cl = sqrt(g * hl), cr = sqrt(g * hr);
+	float slow = min(L.u.x - cl, R.u.x - cr), fast = max(L.u.x + cl, R.u.x + cr);
+	if (dl) { slow = R.u.x - 2.0 * cr; fast = R.u.x + cr; }
+	else if (dr) { slow = L.u.x - cl; fast = L.u.x + 2.0 * cl; }
+	vec2 fl = vec2(hl * L.u.x, hl * L.u.x * L.u.x + 0.5 * g * hl * hl);
+	vec2 fr = vec2(hr * R.u.x, hr * R.u.x * R.u.x + 0.5 * g * hr * hr);
+	vec2 f;
+	if (slow >= 0.0) f = fl;
+	else if (fast <= 0.0) f = fr;
+	else f = (fast * fl - slow * fr + slow * fast * (vec2(hr, hr * R.u.x) - vec2(hl, hl * L.u.x))) / (fast - slow);
+	bool from_left = f.x >= 0.0;
+	carried = f.x * (from_left ? L.c : R.c);
+	return vec3(f, f.x * (from_left ? L.u.y : R.u.y));
+}
+
+// Sideways mixing between two cells, from a mixing length set by cell width.
+float mixing(Side a, Side b) {
+	float h = min(a.h, b.h);
+	if (h <= p.dry || p.options.w <= 0.0) return 0.0;
+	return h * p.options.w * abs(b.u.y - a.u.y);
 }
 
 // A hull imposes an external pressure p = rho*g*head. Including head
@@ -194,6 +224,7 @@ void main() {
 		float depth = max(p.inflow_low + p.inflow_depth - bed.x, 0.0);
 		float speed = min(p.max_speed, pow(depth, 2.0 / 3.0) * sqrt(max(p.inflow_slope, 0.0)) / max(bed.y, 1e-6));
 		imageStore(state_out, at, vec4(depth, depth * speed, 0.0, 0.0));
+		imageStore(carry_out, at, vec4(depth * p.heat.x, 0.0, 0.0, 0.0));
 		return;
 	}
 
@@ -218,7 +249,10 @@ void main() {
 	}
 	if (max(max(max(here.x, west.x), max(east.x, south.x)), north.x) <= p.dry && feed <= 0.0 && !brushed) {
 		// Keep sub-threshold films, including water still draining away.
-		imageStore(state_out, at, vec4(here.x * exp(-max(aux.z, 0.0) * p.dt), 0.0, 0.0, 0.0));
+		float left_over = pass_id.blend > 0.0 ? exp(-max(aux.z, 0.0) * p.dt) : 1.0;
+		vec4 rest = mix(vec4(here.x, 0.0, 0.0, 0.0), imageLoad(state_base, at) * vec4(1.0, 1.0, 1.0, 0.0), pass_id.blend);
+		imageStore(state_out, at, rest * left_over);
+		imageStore(carry_out, at, mix(imageLoad(carry_in, at), imageLoad(carry_base, at), pass_id.blend) * left_over);
 		return;
 	}
 
@@ -250,41 +284,64 @@ void main() {
 	vec3 e = vec3(bed_east + east.x, east.y / max(east.x, p.dry), east.x);
 	vec3 s = vec3(bed_south + south.x, south.z / max(south.x, p.dry), south.x);
 	vec3 n = vec3(bed_north + north.x, north.z / max(north.x, p.dry), north.x);
-	// The outer slope stencil at an interior face must agree on both
-	// sides, even next to a wall where the flux uses mirrored momentum.
-	vec2 centre_velocity = here.yz / max(here.x, p.dry);
-	if (at.x == 0) w.y = centre_velocity.x;
-	if (at.x == last.x) e.y = centre_velocity.x;
-	if (at.y == 0) s.y = centre_velocity.y;
-	if (at.y == last.y) n.y = centre_velocity.y;
 	float along = p.dt / p.dx;
 	float across = p.dt / p.dy;
-	float push_a, push_b;
-	// Along the street.
-	vec3 from_west = trade(west.xyz, bed_west, here.xyz, bed_here, stencil(max(at - 2 * X, ivec2(0)), false), e, along, push_a, push_b);
-	float west_push = push_b;
-	vec3 to_east = trade(here.xyz, bed_here, east.xyz, bed_east, w, stencil(min(at + 2 * X, last), false), along, push_a, push_b);
-	float east_push = push_a;
-	// Across it. Here the speed across the edge is the second of the pair.
-	vec3 from_south = trade(south.xzy, bed_south, here.xzy, bed_here, stencil(max(at - 2 * Y, ivec2(0)), true), n, across, push_a, push_b);
-	float south_push = push_b;
-	vec3 to_north = trade(here.xzy, bed_here, north.xzy, bed_north, s, stencil(min(at + 2 * Y, last), true), across, push_a, push_b);
-	float north_push = push_a;
+	Side lo, hi, junk, wh, el, sh, nl;
+	float pa, pb;
+	Side C = cell(at, X, 0, last, closed);
+	Side W = cell(at, X, -1, last, closed), E = cell(at, X, 1, last, closed);
+	faces(cell(at, X, -2, last, closed), W, C, junk, wh);
+	faces(W, C, E, lo, hi);
+	faces(C, E, cell(at, X, 2, last, closed), el, junk);
+	vec2 cw, ce, cs, cn;
+	vec3 from_west = trade(wh, lo, pa, pb, cw); float west_push = pb;
+	vec3 to_east = trade(hi, el, pa, pb, ce); float east_push = pa;
+	float bed_x = 0.5 * p.gravity * (lo.h + hi.h) * (lo.bed - hi.bed);
+	float mw = mixing(W, C), me = mixing(C, E);
+	from_west.z -= mw * (C.u.y - W.u.y); to_east.z -= me * (E.u.y - C.u.y);
+	cw -= mw * (C.c - W.c); ce -= me * (E.c - C.c);
+	Side D = cell(at, Y, 0, last, closed);
+	Side S = cell(at, Y, -1, last, closed), N = cell(at, Y, 1, last, closed);
+	faces(cell(at, Y, -2, last, closed), S, D, junk, sh);
+	faces(S, D, N, lo, hi);
+	faces(D, N, cell(at, Y, 2, last, closed), nl, junk);
+	vec3 from_south = trade(sh, lo, pa, pb, cs); float south_push = pb;
+	vec3 to_north = trade(hi, nl, pa, pb, cn); float north_push = pa;
+	float bed_y = 0.5 * p.gravity * (lo.h + hi.h) * (lo.bed - hi.bed);
+	float ms = mixing(S, D), mn = mixing(D, N);
+	from_south.z -= ms * (D.u.y - S.u.y); to_north.z -= mn * (N.u.y - D.u.y);
+	cs -= ms * (D.c - S.c); cn -= mn * (N.c - D.c);
 
 	float depth = here.x - along * (to_east.x - from_west.x) - across * (to_north.x - from_south.x);
 	vec2 moving = here.yz;
-	moving.x -= along * ((to_east.y + east_push) - (from_west.y + west_push)) + across * (to_north.z - from_south.z);
-	moving.y -= along * (to_east.z - from_west.z) + across * ((to_north.y + north_push) - (from_south.y + south_push));
+	moving.x -= along * ((to_east.y + east_push) - (from_west.y + west_push) - bed_x) + across * (to_north.z - from_south.z);
+	moving.y -= along * (to_east.z - from_west.z) + across * ((to_north.y + north_push) - (from_south.y + south_push) - bed_y);
+	vec4 carry = imageLoad(carry_in, at);
+	carry.xy -= along * (ce - cw) + across * (cn - cs);
 	depth = max(depth, 0.0);
+	if (pass_id.blend <= 0.0) {
+		// Predictor. Fluxes only: feeds, friction and wind act once, below.
+		float pace = depth > p.dry ? length(moving) / depth : 0.0;
+		moving *= depth > p.dry ? min(1.0, p.max_speed / max(pace, 1e-6)) : 0.0;
+		imageStore(state_out, at, vec4(depth, moving, here.w));
+		imageStore(carry_out, at, carry);
+		return;
+	}
+	vec4 base = imageLoad(state_base, at);
+	depth = mix(depth, base.x, pass_id.blend);
+	moving = mix(moving, base.yz, pass_id.blend);
+	carry = mix(carry, imageLoad(carry_base, at), pass_id.blend);
 
 	// Water arriving from a hose, a pipe or the road, and water going down a drain.
 	float arriving = feed * p.dt;
 	depth += arriving;
 	moving += arriving * aux.xy;
+	carry.x += arriving * aux.w;
 	if (aux.z > 0.0) {
 		float kept = exp(-aux.z * p.dt);
 		depth *= kept;
 		moving *= kept;
+		carry *= kept;
 	}
 
 	// Passing things: the wash from a car's tyre, a frog jumping in.
@@ -312,6 +369,7 @@ void main() {
 		float added = p.brush_push[i].x * p.dt * reach;
 		depth += added;
 		moving += added * arriving_at;
+		carry.x += added * p.brush_more[i].z;
 		float shove = clamp(p.brush_push[i].w * p.dt * reach, 0.0, 1.0);
 		moving = mix(moving, depth * arriving_at, shove);
 		stirred = max(stirred, reach * min(p.brush_push[i].w * 0.02 + p.brush_push[i].x * 2.5, 0.85));
@@ -341,12 +399,19 @@ void main() {
 		vec2 speed = moving / depth;
 		float pace = length(speed);
 		float drag = 1.0 + p.dt * p.gravity * bed.y * bed.y * pace / (depth * pow(depth, 1.0 / 3.0));
+		if (p.heat.w > 0.0) {
+			// Smooth laminar film: 3 nu u / h, with nu from the water's own temperature.
+			float t = clamp(carry.x / depth, 0.0, 95.0);
+			float nu = 1.79e-6 / (1.0 + 0.0337 * t + 0.000221 * t * t);
+			drag += p.dt * 3.0 * nu / (depth * depth);
+		}
 		speed /= drag;
 		pace /= drag;
 		if (pace > p.max_speed) {
 			speed *= p.max_speed / pace;
 		}
 		moving = speed * depth;
+		carry.x = depth * mix(p.heat.y, carry.x / depth, exp(-p.heat.z * p.dt / depth));
 
 		// Foam is made where the surface is steep (a jump, the foot of a
 		// fall, a wave breaking on the curb) and where water is thrown in.
@@ -383,4 +448,5 @@ void main() {
 	moving = mix(moving, vec2(0.0), lessThan(abs(moving), vec2(1e-12)));
 	foam = foam < 1e-3 ? 0.0 : foam;
 	imageStore(state_out, at, vec4(depth, moving, foam));
+	imageStore(carry_out, at, carry);
 }

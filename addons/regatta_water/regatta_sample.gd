@@ -15,6 +15,12 @@ var foam := 0.0
 var roughness := 0.0
 var surface_range := 0.0
 var column := 0
+## Speed over wave speed. Below 1 tranquil, above 1 shooting.
+var froude := 0.0
+## Weight of the water on the bed and the push of the current on a face held
+## square to it, in pascals. Hydrostatic: no impact or suction peaks.
+var bed_pressure := 0.0
+var dynamic_pressure := 0.0
 
 
 func read(water: PackedFloat32Array, bed: PackedFloat32Array, size: Vector2i,
@@ -29,6 +35,9 @@ func read(water: PackedFloat32Array, bed: PackedFloat32Array, size: Vector2i,
 	roughness = 0.0
 	surface_range = 0.0
 	column = 0
+	froude = 0.0
+	bed_pressure = 0.0
+	dynamic_pressure = 0.0
 	if size.x < 2 or size.y < 2 or cell.x <= 0.0 or cell.y <= 0.0 \
 			or water.size() != size.x * size.y * 4 or bed.size() != water.size():
 		push_error("Invalid sampling grid")
@@ -82,6 +91,9 @@ func read(water: PackedFloat32Array, bed: PackedFloat32Array, size: Vector2i,
 	surface_y = surface / wet
 	depth = surface_y - ground_y
 	surface_range = highest - lowest
+	froude = current.length() / sqrt(9.81 * depth)
+	bed_pressure = 1000.0 * 9.81 * depth
+	dynamic_pressure = 500.0 * current.length_squared()
 	if wet_corners == 4:
 		gradient.x = lerpf(tops.y - tops.x, tops.w - tops.z, across) / cell.x
 		gradient.y = lerpf(tops.z - tops.x, tops.w - tops.y, along) / cell.y
