@@ -178,11 +178,13 @@ vec4 trace_local(vec3 origin, vec3 ray, mat4 proj, mat4 inv_proj, float clip_far
 			}
 			vec2 border = min(uv, 1.0 - uv);
 			float weight = smoothstep(0.0, 0.06, min(border.x, border.y));
-			weight *= 1.0 - smoothstep(0.015, 0.095, gap / (1.0 + travel));
+			weight *= 1.0 - smoothstep(0.006, 0.035, gap / (1.0 + travel));
 			weight *= 1.0 - smoothstep(3.0, 7.0, travel);
 			// Widen the reflection footprint with path length. Use three
 			// local samples instead of generating a full screen mip chain.
-			vec2 radius = vec2(0.53, 1.0) * min(0.004, blur * blur * travel / max(-origin.z, 0.1));
+			// Bound the kernel in pixels so nearby silhouettes stay sharp at 4K.
+			vec2 texel = 1.0 / vec2(textureSize(screen_behind, 0));
+			vec2 radius = min(1.25 * texel, vec2(0.53, 1.0) * blur * blur * travel / max(-origin.z, 0.1));
 			vec3 reflected = textureLod(screen_behind, uv, 0.0).rgb * 0.5
 					+ textureLod(screen_behind, uv + radius, 0.0).rgb * 0.25
 					+ textureLod(screen_behind, uv - radius, 0.0).rgb * 0.25;
@@ -323,6 +325,9 @@ void fragment() {
 	// and reject offsets that land in front of the surface.
 	vec3 ray = refract(-VIEW, surface_normal, 1.0 / 1.333);
 	float path = deep / max(-dot(ray, surface_normal), 0.3);
+	// A partly submerged object can be much nearer than the bed.
+	float view_slope = max(-ray.z, 0.1);
+	path = min(path, max(0.0, gap) / view_slope);
 	vec2 target = project_uv(VERTEX + ray * path, PROJECTION_MATRIX);
 	vec2 uv = mix(SCREEN_UV, target, clamp(bending * 20.0, 0.0, 2.0));
 	// Shorten the ray smoothly near an edge. Clamping to the last
@@ -331,8 +336,11 @@ void fragment() {
 	vec2 offset = uv - SCREEN_UV;
 	uv = SCREEN_UV + offset * edge / (edge + abs(offset) + vec2(1e-6));
 	float behind = eye_depth(uv, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z;
-	uv = mix(SCREEN_UV, uv, smoothstep(0.0, 0.004, behind));
-	float thickness = min(path, max(0.0, eye_depth(uv, INV_PROJECTION_MATRIX, CLIP_SPACE_FAR) + VERTEX.z) / max(-ray.z, 0.1));
+	// Reject a step across a silhouette. Interpolating UVs would sample
+	// unrelated pixels between the hull and its refracted outline.
+	bool blocked = behind <= 0.0 || abs(behind - gap) > max(0.008, 0.55 * gap);
+	uv = blocked ? SCREEN_UV : uv;
+	float thickness = min(path, max(0.0, blocked ? gap : behind) / view_slope);
 	// Use the local speed, depth and velocity gradients as a proxy for
 	// bed disturbance. Retain the same advected patterns as the surface.
 	float scour = smoothstep(0.27, 1.2, speed) * (1.0 - smoothstep(0.025, 0.115, deep));
