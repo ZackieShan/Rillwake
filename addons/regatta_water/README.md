@@ -40,8 +40,9 @@ The demo and tests were run with Godot 4.8 stable, Forward+ and Vulkan on Linux.
 | Map | R | G | B | A |
 | --- | --- | --- | --- | --- |
 | Bed | Elevation | Manning n | Base feed in m/s | Additional feed at full storm |
-| Aux | Feed speed along | Feed speed across | Drain rate in 1/s | Reserved |
+| Aux | Feed speed along | Feed speed across | Drain rate in 1/s | Feed temperature in C |
 | State | Depth h | h times along speed | h times across speed | Foam fraction |
+| Carry | h times temperature in C | h times dye | Spare | Spare |
 | Optional air | Along wind at 10 m | Across wind at 10 m | Rain exposure from 0 to 1 | Reserved |
 
 Depth, feeds, roughness and drainage must be nonnegative. The default
@@ -83,19 +84,39 @@ columns and rows. The optional arrays have four floats per entry.
 | 3–6 | Storm fraction, inlet depth, inlet reference elevation and inlet slope |
 | 7–9 | Gravity, numerical dry threshold and speed limit |
 | 10–11 | Brush count up to 12 and cross-stream origin |
-| BRUSH_PLACE, BRUSH_PUSH, BRUSH_MORE | Centre and two positive radii, then depth feed, two feed velocities and relaxation rate, then outward and tangential speeds in m/s (positive turns +X toward +Y). Zero depth feed stirs existing water without adding any |
+| BRUSH_PLACE, BRUSH_PUSH, BRUSH_MORE | Centre and two positive radii, then depth feed, two feed velocities and relaxation rate, then outward and tangential speeds in m/s (positive turns +X toward +Y) and the temperature of added water in C. Zero depth feed stirs existing water without adding any |
 | WIND | Uniform along and across wind at 10 m, paddle count up to 48, drag coefficient times air/water density ratio |
 | PADDLE_BOX | Lower and upper corners enclosing every paddle footprint |
 | PADDLE_PLACE, PADDLE_PUSH | Centre and two positive radii, then body velocities, drag in m/s and peak pressure head in metres |
-| OPTIONS | Closed ends flag, spatial wind flag, wave correction (0.82), shear mixing (0.045) |
+| OPTIONS | Closed ends flag, spatial wind flag, reconstruction (1.0), shear mixing (0.045) |
+| HEAT | Inlet temperature and air temperature in C, surface exchange in m/s, viscous film drag flag |
 
-The finite-volume solver uses hydrostatic reconstruction and HLL fluxes.
-A minmod limiter restores part of the wave height lost to numerical
-diffusion on smooth wet stencils. It fades out at steep fronts. The shear
-term exchanges tangential momentum between neighbouring streams. Set
+The finite-volume solver is second order in space and time. It reconstructs
+free surface, depth, velocity and temperature inside each cell, applies
+hydrostatic reconstruction and HLL fluxes at the faces, and averages two
+passes per substep (Heun). Cells beside dry ground, and beds that step up and
+down by more than the depth between neighbouring cells, use first order. The
+shear term exchanges tangential momentum between neighbouring streams. Set
 `OPTIONS + 2` or `OPTIONS + 3` to zero to disable either term independently.
-Keep the defaults when starting out. The wave check compares a moving
-pulse against the same simulation with the correction disabled.
+The checks compare waves, eddies and slopes with exact results.
+
+### Flow rate, temperature and pressure
+
+`brush_rate(litres_per_second, radii)` gives the depth feed for a brush.
+`discharge(state, size, cell, column)` measures the litres per second passing
+a column. For a fixed pipe, divide its flow by the area of its cells and put
+the result in bed B, with its speed and temperature in the aux map.
+
+`set_water(state, celsius)` sets one temperature. `set_carry` and `read_carry`
+handle a varied field and a dye channel. Heat moves with the water, mixes in
+shear and is conserved. Set `HEAT + 2` to cool toward the air. Set `HEAT + 3`
+to 1 to add laminar drag, with viscosity taken from the temperature. That
+matters in films of a few millimetres and is negligible in deeper water.
+
+`RegattaSample` reports `froude`, `bed_pressure` and `dynamic_pressure` in
+pascals. The pressures are hydrostatic and depth averaged. They exclude hull
+head and impact peaks. A vertical drop in the bed does not accelerate the
+water: a fall of any height lands with the same speed.
 
 For a hull, spread the upward reaction over an elliptical patch of radii
 a and b. The solver weights the pressure by the square of one minus
