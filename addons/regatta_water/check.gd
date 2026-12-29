@@ -25,6 +25,10 @@ func _initialize() -> void:
 		_shear_layer()
 		_wash()
 		_release()
+		_slope()
+		_eddy()
+		_warmth()
+		_film()
 		_solver.stop()
 		_expect(_solver.start(SIZE.x, SIZE.y, shader), "restart after release")
 		_solver.stop()
@@ -76,6 +80,8 @@ func _sample() -> void:
 	state[4] = 0.08
 	state[5] = 0.16
 	query.read(state, bed, SIZE, CELL, Vector2(CELL.x, CELL.y * 0.5))
+	_expect(absf(query.bed_pressure - 588.6) < 0.1 and absf(query.dynamic_pressure - 1125.0) < 0.1
+			and absf(query.froude - 1.955) < 0.01, "pressure and Froude number")
 	_expect(is_equal_approx(query.depth, 0.06) and is_equal_approx(query.current.x, 1.5)
 			and is_equal_approx(query.gradient.x, 1.0), "depth, velocity and slope at a face")
 	bed[4] = 0.12
@@ -316,3 +322,124 @@ func _release() -> void:
 		print("Reservoir %.0f mm, retained %.2f mm, downstream %.3f m/s" % [upstream * 1000, rise * 1000, speed])
 		_expect(rise > 0.004 and speed > 0.1 and surge[gauge] > held[gauge], "removing the ridge sends a surge downstream")
 		_expect(absf(_sum(surge) / _sum(state) - 1.0) < 1e-5, "ridge removal preserves volume")
+
+
+## Uniform flow down a slope settles at the speed Manning's law gives, even
+## where the bed falls by more than the depth from one cell to the next.
+func _slope() -> void:
+	const N := 0.016
+	for slope: Vector2 in [Vector2(0.005, 0.03), Vector2(0.1, 0.005), Vector2(0.3, 0.003)]:
+		var speed := pow(slope.y, 2.0 / 3.0) * sqrt(slope.x) / N
+		var bed := _grid()
+		var state := _grid(slope.y)
+		for i: int in range(0, bed.size(), 4):
+			bed[i] = slope.x * (SIZE.x - (i >> 2) % SIZE.x) * CELL.x
+			bed[i + 1] = N
+			state[i + 1] = slope.y * speed
+		var params := ShallowWater.parameters(CELL, 0.004)
+		params[ShallowWater.WIND + 3] = 0.0
+		params[ShallowWater.OPTIONS] = 0.0
+		params[4] = slope.y
+		params[5] = bed[0]
+		params[6] = slope.x
+		_solver.set_maps(bed, _grid())
+		var flow := _run(state, params, 2500)
+		var settled := flow[CENTRE + 1] / flow[CENTRE]
+		_expect(absf(settled / speed - 1.0) < 0.02,
+				"slope %.3f, %.0f mm deep: %.3f m/s, expected %.3f" % [slope.x, slope.y * 1000, settled, speed])
+
+
+## An eddy whose surface dips just enough to hold it together should keep
+## turning. What it loses is the grid's doing.
+func _eddy() -> void:
+	const R := 0.1
+	const U := 0.25
+	var middle := Vector2(SIZE) * CELL * 0.5
+	var state := _grid()
+	for y: int in SIZE.y:
+		for x: int in SIZE.x:
+			var from := (Vector2(x, y) + Vector2(0.5, 0.5)) * CELL - middle
+			var a := from.length_squared() / (R * R)
+			var h := 0.03 - U * U / (2.0 * 9.81) * exp(1.0 - a)
+			var turn := U / R * exp(0.5 * (1.0 - a)) * h
+			var i := (y * SIZE.x + x) * 4
+			state[i] = h
+			state[i + 1] = -turn * from.y
+			state[i + 2] = turn * from.x
+	_solver.set_maps(_grid(), _grid())
+	var params := ShallowWater.parameters(CELL, 0.004)
+	params[ShallowWater.WIND + 3] = 0.0
+	var second := _energy(_run(state, params, 500)) / _energy(state)
+	params[ShallowWater.OPTIONS + 2] = 0.0
+	var first := _energy(_run(state, params, 500)) / _energy(state)
+	_expect(second > 0.6 and second < 1.0 and second > first * 1.5,
+			"eddy energy after 2 s, %.0f%% vs %.0f%% at first order" % [second * 100, first * 100])
+
+
+func _energy(state: PackedFloat32Array) -> float:
+	var total := 0.0
+	for i: int in range(0, state.size(), 4):
+		if state[i] > 0.0001:
+			total += (state[i + 1] * state[i + 1] + state[i + 2] * state[i + 2]) / state[i]
+	return total
+
+
+## Pour hot water into a cold tank. Volume matches litres a second, heat adds
+## up, and no cell leaves the range of the two temperatures.
+func _warmth() -> void:
+	var params := ShallowWater.parameters(CELL, DT)
+	var reach := Vector2(0.24, 0.12)
+	params[10] = 1.0
+	params[ShallowWater.BRUSH_PLACE] = 1.3
+	params[ShallowWater.BRUSH_PLACE + 1] = 0.2125
+	params[ShallowWater.BRUSH_PLACE + 2] = reach.x
+	params[ShallowWater.BRUSH_PLACE + 3] = reach.y
+	params[ShallowWater.BRUSH_PUSH] = ShallowWater.brush_rate(2.0, reach)
+	params[ShallowWater.BRUSH_MORE] = 0.3
+	params[ShallowWater.BRUSH_MORE + 2] = 60.0
+	_solver.set_maps(_grid(), _grid())
+	var state := _grid(0.02)
+	_solver.set_water(state, 10.0)
+	var filled := _solver.step(params, 1500).to_float32_array()
+	var carry := _solver.read_carry()
+	var litres := (_sum(filled) - _sum(state)) * CELL.x * CELL.y * 1000.0
+	_expect(absf(litres - 3.0) < 0.06, "2 L/s for 1.5 s adds %.3f L" % litres)
+	var heat := (_sum(carry) - _sum(state) * 10.0) * CELL.x * CELL.y * 1000.0
+	_expect(absf(heat / litres - 60.0) < 0.05, "added water carries %.2f C" % (heat / litres))
+	var coldest := INF
+	var hottest := -INF
+	for i: int in range(0, carry.size(), 4):
+		coldest = minf(coldest, carry[i] / filled[i])
+		hottest = maxf(hottest, carry[i] / filled[i])
+	_expect(coldest > 9.99 and hottest < 60.01 and hottest > 20.0, "temperatures stay between %.2f and %.2f C" % [coldest, hottest])
+
+
+## A 1 mm film feels the water's viscosity, so hot water outruns cold. Deep
+## flow is rough and turbulent and hardly notices.
+func _film() -> void:
+	const N := 0.016
+	const SLOPE := 0.02
+	for h: float in [0.001, 0.03]:
+		var speeds: Array[float] = []
+		for celsius: float in [5.0, 60.0]:
+			var nu := 1.79e-6 / (1.0 + 0.0337 * celsius + 0.000221 * celsius * celsius)
+			var a := 9.81 * N * N / pow(h, 4.0 / 3.0)
+			var b := 3.0 * nu / (h * h)
+			var exact := (sqrt(b * b + 4.0 * a * 9.81 * SLOPE) - b) / (2.0 * a)
+			var bed := _grid()
+			var state := _grid(h)
+			for i: int in range(0, bed.size(), 4):
+				bed[i] = SLOPE * (SIZE.x - (i >> 2) % SIZE.x) * CELL.x
+				bed[i + 1] = N
+				state[i + 1] = h * exact
+			var params := ShallowWater.parameters(CELL, 0.004)
+			params[ShallowWater.WIND + 3] = 0.0
+			params[ShallowWater.HEAT + 3] = 1.0
+			_solver.set_maps(bed, _grid())
+			_solver.set_water(state, celsius)
+			# Short enough that the closed ends have not reached the middle.
+			var flow := _solver.step(params, 100).to_float32_array()
+			speeds.append(flow[CENTRE + 1] / flow[CENTRE])
+			_expect(absf(speeds[-1] / exact - 1.0) < 0.03, "%.0f mm at %.0f C: %.4f m/s, expected %.4f" % [h * 1000, celsius, speeds[-1], exact])
+		var gain := speeds[1] / speeds[0]
+		_expect(gain > 1.5 if h < 0.01 else gain < 1.03, "heat speeds up a %.0f mm flow %.2f times" % [h * 1000, gain])

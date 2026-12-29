@@ -12,7 +12,9 @@ const BRUSHES: int = 12
 ## The most bits of hull that can hold the water back in one tick.
 const PADDLES: int = 48
 ## Floats in the block of numbers handed to the shader each tick.
-const PARAM_FLOATS: int = 552
+const PARAM_FLOATS: int = 556
+## Inlet temperature, air temperature (C), surface exchange (m/s), film drag on.
+const HEAT: int = 552
 const OPTIONS: int = 548
 const BRUSH_PLACE: int = 12
 const BRUSH_PUSH: int = 60
@@ -30,6 +32,8 @@ var _shader: RID
 var _pipeline: RID
 var _states: Array[RID] = []
 var _bed: RID
+## Depth times temperature and depth times dye, carried with the water.
+var _carry: Array[RID] = []
 var _aux: RID
 var _params: RID
 var _forcing: RID
@@ -56,8 +60,12 @@ static func parameters(cell: Vector2, seconds: float) -> PackedFloat32Array:
 	values[9] = 8.0
 	values[WIND + 3] = 1.225 / 1000.0 * 0.0013
 	values[OPTIONS] = 1.0
-	values[OPTIONS + 2] = 0.82 # Fraction of limited wave correction.
+	values[OPTIONS + 2] = 1.0 # 1 second order, 0 first order.
 	values[OPTIONS + 3] = 0.045 # Shear mixing coefficient.
+	values[HEAT] = 15.0
+	values[HEAT + 1] = 15.0
+	for brush: int in BRUSHES:
+		values[BRUSH_MORE + brush * 4 + 2] = 15.0
 	return values
 
 
@@ -96,8 +104,9 @@ func start(grid_columns: int, grid_rows: int, shader_file: RDShaderFile,
 		return false
 	var blank: PackedByteArray = PackedByteArray()
 	blank.resize(columns * rows * 16)
-	for index: int in 2:
+	for index: int in 3:
 		_states.append(_texture(blank))
+		_carry.append(_texture(blank))
 	_bed = _texture(blank)
 	_aux = _texture(blank)
 	_forcing = _texture(blank)
@@ -114,10 +123,12 @@ func start(grid_columns: int, grid_rows: int, shader_file: RDShaderFile,
 		if not handle.is_valid():
 			stop()
 			return false
-	for index: int in 2:
+	# in, base, out. State 1 only ever holds the predictor.
+	for link: Vector3i in [Vector3i(0, 0, 1), Vector3i(1, 0, 2), Vector3i(2, 2, 1), Vector3i(1, 2, 0)]:
 		var uniforms: Array[RDUniform] = [
-			_image(0, _states[index]), _image(1, _states[1 - index]), _image(2, _bed), _image(3, _aux),
-			_image(6, _forcing),
+			_image(0, _states[link.x]), _image(1, _states[link.z]), _image(2, _bed), _image(3, _aux),
+			_image(6, _forcing), _image(7, _states[link.y]),
+			_image(8, _carry[link.x]), _image(9, _carry[link.z]), _image(10, _carry[link.y]),
 		]
 		var block: RDUniform = RDUniform.new()
 		block.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER
@@ -153,14 +164,33 @@ func set_maps(bed: PackedFloat32Array, aux: PackedFloat32Array) -> void:
 	_device.texture_update(_aux, 0, aux.to_byte_array())
 
 
-## Replaces the water itself. Four floats a cell.
-func set_water(state: PackedFloat32Array) -> void:
+## Peak depth feed (m/s) for BRUSH_PUSH that pours in this many litres a
+## second over an ellipse with these radii. Use radii of three cells or more.
+static func brush_rate(litres_per_second: float, reach: Vector2) -> float:
+	return 3.0 * litres_per_second * 0.001 / (PI * reach.x * reach.y)
+
+
+## Litres a second passing down the channel through one column of cells.
+static func discharge(state: PackedFloat32Array, size: Vector2i, cell: Vector2, column: int) -> float:
+	var total := 0.0
+	for row: int in size.y:
+		total += state[(row * size.x + column) * 4 + 1]
+	return total * cell.y * 1000.0
+
+
+## Replaces the water itself, all at one temperature. Four floats a cell.
+func set_water(state: PackedFloat32Array, celsius: float = 15.0) -> void:
 	if _device == null:
 		return
 	if state.size() != columns * rows * 4:
 		push_error("Expected four floats per water cell")
 		return
 	_device.texture_update(_states[_latest], 0, state.to_byte_array())
+	var warmth := PackedFloat32Array()
+	warmth.resize(state.size())
+	for i: int in range(0, state.size(), 4):
+		warmth[i] = state[i] * celsius
+	set_carry(warmth)
 
 
 ## RG is wind velocity at 10 m, in grid axes. Covers the same rectangle
@@ -189,18 +219,17 @@ func step(params: PackedFloat32Array, steps: int) -> PackedByteArray:
 	var groups_y: int = (rows + 7) / 8
 	var list: int = _device.compute_list_begin()
 	_device.compute_list_bind_compute_pipeline(list, _pipeline)
-	# Bed potential, hull pressure and drag footprints stay fixed for
-	# the whole batch. Rasterize once, even when the boat is stationary.
 	_device.compute_list_bind_uniform_set(list, _sets[_latest], 0)
-	_device.compute_list_set_push_constant(list, PackedInt32Array([1]).to_byte_array(), 4)
+	_device.compute_list_set_push_constant(list, _pass(1, 0.0), 8)
 	_device.compute_list_dispatch(list, groups_x, groups_y, 1)
 	_device.compute_list_add_barrier(list)
-	_device.compute_list_set_push_constant(list, PackedInt32Array([0]).to_byte_array(), 4)
 	for index: int in steps:
-		_device.compute_list_bind_uniform_set(list, _sets[_latest], 0)
-		_device.compute_list_dispatch(list, groups_x, groups_y, 1)
-		_device.compute_list_add_barrier(list)
-		_latest = 1 - _latest
+		for stage: int in 2:
+			_device.compute_list_bind_uniform_set(list, _sets[_latest + stage], 0)
+			_device.compute_list_set_push_constant(list, _pass(0, 0.5 * stage), 8)
+			_device.compute_list_dispatch(list, groups_x, groups_y, 1)
+			_device.compute_list_add_barrier(list)
+		_latest = 2 - _latest
 	_device.compute_list_end()
 	_readback = PackedByteArray()
 	# Stage the transfer in the same submission. Callers still get the
@@ -213,6 +242,33 @@ func step(params: PackedFloat32Array, steps: int) -> PackedByteArray:
 	return _readback
 
 
+func _pass(prepare: int, blend: float) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.resize(8)
+	bytes.encode_s32(0, prepare)
+	bytes.encode_float(4, blend)
+	return bytes
+
+
+## Replaces what the water carries: depth * temperature (C) in red and
+## depth * dye in green. The other two channels are spare.
+func set_carry(carry: PackedFloat32Array) -> void:
+	if _device == null:
+		return
+	if carry.size() != columns * rows * 4:
+		push_error("Expected four floats per carried cell")
+		return
+	_device.texture_update(_carry[_latest], 0, carry.to_byte_array())
+
+
+## Reads back what the water carries. This is a second transfer, so call it
+## only when gameplay needs a temperature. Divide by depth for the value.
+func read_carry() -> PackedFloat32Array:
+	if _device == null:
+		return PackedFloat32Array()
+	return _device.texture_get_data(_carry[_latest], 0).to_float32_array()
+
+
 func _accept_readback(data: PackedByteArray) -> void:
 	_readback = data
 
@@ -221,13 +277,14 @@ func _accept_readback(data: PackedByteArray) -> void:
 func stop() -> void:
 	if _device == null:
 		return
-	for resource: RID in _sets + _states + [_bed, _aux, _forcing, _air, _sampler, _params, _pipeline, _shader]:
+	for resource: RID in _sets + _states + _carry + [_bed, _aux, _forcing, _air, _sampler, _params, _pipeline, _shader]:
 		if resource.is_valid():
 			_device.free_rid(resource)
 	_device.free()
 	_device = null
 	_sets.clear()
 	_states.clear()
+	_carry.clear()
 	_latest = 0
 	_readback = PackedByteArray()
 	_shader = RID()
