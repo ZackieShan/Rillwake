@@ -282,6 +282,14 @@ func _wash() -> void:
 			"momentum brush drives a surge without adding water")
 	_expect(_sum(_run(_grid(), params, 20)) == 0.0, "dry brush leaves the bed dry")
 
+	params[ShallowWater.BRUSH_PUSH + 2] = 0.0
+	for spin: float in [-1.25, 1.25]:
+		params[ShallowWater.BRUSH_MORE + 1] = spin
+		var vortex := _run(state, params, 50)
+		_expect(vortex[CENTRE+10]*spin > 0.001 and vortex[CENTRE-6]*spin < -0.001,
+				"opposite banks turn around the core at %s m/s" % spin)
+		_expect(absf(_sum(vortex)/_sum(state)-1.0) < 1e-5,"circulation conserves water")
+
 
 ## Start with the same uneven depth in two closed channels. A dry ridge
 ## holds one back for half a second, then comes out without adding water.

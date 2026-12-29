@@ -55,7 +55,7 @@ layout(set = 0, binding = 4, std140) uniform Params {
 	vec4 paddle_place[PADDLES];
 	// its own speed along and across, hold on the water (m/s), pressure head (m)
 	vec4 paddle_push[PADDLES];
-	// speed the added water spreads outward from the middle at (m/s), unused
+	// outward and tangential speeds (m/s), unused, unused
 	vec4 brush_more[BRUSHES];
 	// closed tank, spatial wind enabled, wave correction, shear mixing
 	vec4 options;
@@ -305,7 +305,9 @@ void main() {
 		float out_by = length(from_centre);
 		vec2 arriving_at = p.brush_push[i].yz;
 		if (out_by > 0.001) {
-			arriving_at += normalize(from_middle) * p.brush_more[i].x * min(out_by * 2.0, 1.0);
+			// The core turns as one body, with a finite velocity at the centre.
+			vec2 radial = normalize(from_middle) * min(out_by * 2.0, 1.0);
+			arriving_at += radial * p.brush_more[i].x + vec2(-radial.y, radial.x) * p.brush_more[i].y;
 		}
 		float added = p.brush_push[i].x * p.dt * reach;
 		depth += added;

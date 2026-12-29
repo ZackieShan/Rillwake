@@ -83,7 +83,7 @@ columns and rows. The optional arrays have four floats per entry.
 | 3–6 | Storm fraction, inlet depth, inlet reference elevation and inlet slope |
 | 7–9 | Gravity, numerical dry threshold and speed limit |
 | 10–11 | Brush count up to 12 and cross-stream origin |
-| BRUSH_PLACE, BRUSH_PUSH, BRUSH_MORE | Centre and two positive radii, then depth feed, two feed velocities and relaxation rate, then outward speed in the first component |
+| BRUSH_PLACE, BRUSH_PUSH, BRUSH_MORE | Centre and two positive radii, then depth feed, two feed velocities and relaxation rate, then outward and tangential speeds in m/s (positive turns +X toward +Y). Zero depth feed stirs existing water without adding any |
 | WIND | Uniform along and across wind at 10 m, paddle count up to 48, drag coefficient times air/water density ratio |
 | PADDLE_BOX | Lower and upper corners enclosing every paddle footprint |
 | PADDLE_PLACE, PADDLE_PUSH | Centre and two positive radii, then body velocities, drag in m/s and peak pressure head in metres |
